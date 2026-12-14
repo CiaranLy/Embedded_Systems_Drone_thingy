@@ -7,6 +7,26 @@ on:
     branches: [main]
 
 jobs:
+  host-tests:
+    name: host tests (gcc + sanitizers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run host tests
+        run: |
+          set -e
+          FLAGS="-std=c11 -Wall -Wextra -Werror -Wconversion -Wshadow -Wdouble-promotion -Wfloat-equal -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc"
+          mkdir -p build
+          gcc $FLAGS test/host/test_hold.c src/hold.c -lm -o build/test_hold
+          gcc $FLAGS test/host/test_telem.c src/telem_json.c src/hold.c -lm -o build/test_telem
+          gcc $FLAGS test/host/test_msp.c src/msp_codec.c src/fc_decode.c src/hold.c -lm -o build/test_msp
+          gcc $FLAGS test/host/test_diag.c src/diag.c -o build/test_diag
+          ./build/test_hold
+          ./build/test_telem
+          ./build/test_msp
+          ./build/test_diag
+
   build:
     name: pio build
     runs-on: ubuntu-latest
