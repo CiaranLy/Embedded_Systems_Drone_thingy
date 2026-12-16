@@ -1,7 +1,9 @@
 # RAM and timing budgets
 
-**Nothing in this file has been measured on the drone yet.** Every
-"measured" column is empty until the firmware has run on the FireBeetle. The
+**The control loop has not been measured yet.** The only measured values
+here are stack and heap readings from the 2026-12-11 boot log, taken with the
+flight controller unpowered: the periodic loop never ran, so treat them as a
+best case and take them again with the FC connected. The
 other numbers come from the source, from line-rate arithmetic, or from the
 framework's configuration. The rule from the lectures: keep at least 25%
 headroom on every budget, and keep the budget in the repository next to the
@@ -22,6 +24,12 @@ I (..) hold: memory: heap free F min Fmin largest L; stack free hold H mon N tel
 - `C` (worst execution time) is the control loop's C below.
 - `heap ... min` is the lowest the heap has been since boot.
 
+CPU time per task (`vTaskGetRunTimeStats()`), with the same timing numbers, is
+at **http://192.168.4.1/stats** on the ESP32's own Wi-Fi, so it can be read
+while the USB cable powers the flight controller. Reload it for new values.
+The counters run from boot and wrap after about 71 minutes. Bench only: filling
+the table can briefly delay the control loop.
+
 Take readings after a few minutes covering standby, hold, hand-back and a
 page open on a phone with Recording on (the heaviest Wi-Fi load). The JSON
 fields `exmax`, `miss` and `orun` carry the same timing numbers to the page.
@@ -30,15 +38,17 @@ fields `exmax`, `miss` and `orun` carry the same timing numbers to the page.
 
 | Item | Size (bytes) | How it was sized | Measured |
 |---|---|---|---|
-| `hold` task stack (control loop) | 6144 | one 296 B snapshot built for publishing, 64 B reply buffer, 264 B MSP parser inside `msp_read_reply`, hold state; start-up `ESP_LOGx` calls (printf with floats, ~1.5-2 kB). Roughly 2.5 kB estimated, so over 25% headroom | free: _to be measured_ |
-| `mon` task stack (serial monitor + watchdog) | 4096 | `ESP_LOGx` with floats (~1.5-2 kB); the snapshot copy is static, not on the stack | free: _to be measured_ |
-| `telem` task stack (10 Hz sender) | 3072 | only queues work for the HTTP server; no snapshot copy | free: _to be measured_ |
+| `hold` task stack (control loop) | 6144 | one 360 B snapshot built for publishing, 64 B reply buffer, 264 B MSP parser inside `msp_read_reply`, hold state; start-up `ESP_LOGx` calls (printf with floats, ~1.5-2 kB). Roughly 2.5 kB estimated, so over 25% headroom | free: 3864 (FC unpowered, loop not running) |
+| `mon` task stack (serial monitor + watchdog) | 4096 | `ESP_LOGx` with floats (~1.5-2 kB); the snapshot copy is static, not on the stack | free: 3028 (FC unpowered) |
+| `telem` task stack (10 Hz sender) | 3072 | only queues work for the HTTP server; no snapshot copy | free: 1964 (FC unpowered) |
+| `load` task stack (overload test) | 2048 | one counting loop, no calls that log | free: _to be measured_ |
 | HTTP server task stack | 4096 | ESP-IDF default (`HTTPD_DEFAULT_CONFIG`); `ws_broadcast`'s snapshot and JSON are static, not on this stack | not reported (no cheap task handle) |
 | UART2 RX ring buffer | 512 | ~60 bytes come back per cycle; flushed every cycle | n/a |
 | UART2 TX buffer | 0 | writes go straight into the 128-byte hardware FIFO; frames are at most 70 bytes | n/a |
-| Telemetry JSON buffer (static) | 704 | worst case 540 bytes + NUL (host test), 30% headroom | checked by host test |
-| Snapshot `telem_t` | 296 each | 4 copies: published (`s_latest`), sender, monitor, and a temporary on the control stack | n/a |
-| Wi-Fi, lwIP, event loop, HTTP server internals | framework | allocated by ESP-IDF at start-up; our code allocates nothing after that | `heap free` / `min` / `largest` |
+| Telemetry JSON buffer (static) | 832 | worst case 622 bytes + NUL (host test), over 25% headroom | checked by host test |
+| Snapshot `telem_t` | 360 each | 6 copies: published (`s_latest`), four static (sender, monitor, `/stats`, command replies), and a temporary on the control stack | n/a |
+| Command and reply queues | 8 messages each | emptied every 40 ms and every 100 ms; created at start-up, never waited on. A full queue is answered `busy` or counted as dropped | dropped count on the serial log |
+| Wi-Fi, lwIP, event loop, HTTP server internals | framework | allocated by ESP-IDF at start-up; our code allocates nothing after that | free: about 201 kB (FC unpowered); `min` / `largest` _to be measured_ |
 
 Headroom check, once measured: for each stack, (configured - used) /
 configured must be at least 25%; for the heap, `min` should stay well above
@@ -55,6 +65,7 @@ Tick: 10 ms (`CONFIG_FREERTOS_HZ` = 100). UART to the FC: 115200 baud 8N1 =
 |---|---|---|---|---|---|---|---|
 | `hold` control loop | 1 | 19 | 40 ms | 40 ms | firm: a missed cycle is counted (`miss`, `orun`); stale data or a stuck loop ends in hand-back to the pilot | _to be measured_ (estimate: a few hundred us) | `exec max` |
 | `mon` serial monitor + watchdog | 1 | 2 | 200 ms | 200 ms | soft | up to ~15 ms per status line (console output is written synchronously at 115200) | n/a |
+| `load` overload test (bench only, else asleep) | 1 | 1 | on request | - | none | all spare time for 30 s | `under load` line, `/stats` |
 | `telem` sender | 0 | 4 | 100 ms | 100 ms | soft: a busy server means a skipped sample | queues one job | n/a |
 | HTTP server, lwIP (18), Wi-Fi (23), event loop | 0 | framework | event-driven | - | soft | framework | n/a |
 
@@ -63,12 +74,24 @@ priority (control 40 ms at 19, monitor 200 ms at 2), as rate-monotonic
 requires. Core 0 holds only telemetry and framework tasks, and no control
 work, so a core-0 overload delays telemetry, never the hold.
 
+### Stop button interrupt
+
+GPIO interrupt on core 0 (installed from `app_main`), away from the control
+loop. It reads the clock, ignores edges within 200 ms of the last one
+(bounce), and puts one message at the front of the command queue with
+`xQueueSendToFrontFromISR`. No loops, no logging, no waiting.
+
+Press to action: the control task reads the queue once per cycle, after its
+replies are in, so at most about one period (40 ms) plus the spread of the
+reply wait (0-30 ms): about 70 ms. The measured time is in every reply (`us`)
+and on the page. _To be measured._
+
 ### Control loop, one cycle
 
 | Part | Time | CPU or blocked |
 |---|---|---|
 | Send two requests (2 x 6 bytes) | 1.04 ms on the wire | CPU only to fill the FIFO; the wire time overlaps the wait below |
-| Wait for both replies | at most 30 ms (`REPLY_WAIT_MS`); typically ~20 ms (Betaflight answers one command per 10 ms) | **blocked**, not CPU: the driver wakes the task per byte |
+| Wait for both replies | at most 30 ms (`REPLY_WAIT_MS`); typically ~20 ms (Betaflight answers one command per 10 ms) | **blocked**, not CPU: the driver's interrupt wakes the task once the line has been idle for 10 byte times (~0.87 ms) or 120 bytes are waiting, so about once per reply |
 | Replies on the wire: attitude 12 bytes, RC ~42 bytes (16-18 channels) | 1.04 ms + ~3.6 ms | inside the wait |
 | Parse ~54 bytes, decode, `hold_step` (two 30-step bisections), publish | _to be measured_ | CPU |
 | Send `MSP_SET_RAW_RC` (10 bytes) | 0.87 ms on the wire | CPU only to fill the FIFO |

@@ -142,6 +142,11 @@ int telem_json(const telem_t *t, uint32_t seq, char *buf, size_t size)
     uint_(&w, "orun", t->link.overruns);
     uint_(&w, "boot", t->boot_count);
     uint_(&w, "rst", t->reset_reason);
+    bool_(&w, "stop", t->stopped);
+    num(&w, "tilt", t->tilt_deg);
+    bool_(&w, "load", t->load_on);
+    uint_(&w, "lexmax", t->timing_load.exec_us.max);
+    uint_(&w, "lmiss", t->timing_load.deadline_misses);
     put(&w, "}");
     if (!w.ok) {
         buf[0] = '\0';

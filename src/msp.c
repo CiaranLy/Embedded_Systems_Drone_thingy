@@ -78,7 +78,8 @@ bool msp_read_reply(uint8_t *cmd_out, uint8_t *out, size_t out_size, uint8_t *ou
     msp_parser_init(&p);
 
     // Wrap-safe: compare elapsed ticks with the timeout, and block in the
-    // driver for the time that is left (it wakes as soon as a byte arrives).
+    // driver for the time that is left. Its interrupt wakes us once the line
+    // has been idle for 10 byte times (~0.87 ms) or 120 bytes are waiting.
     const TickType_t start = xTaskGetTickCount();
     const TickType_t limit = (TickType_t)fc_ms_to_ticks(timeout_ms, (uint32_t)configTICK_RATE_HZ);
     bool got = false;

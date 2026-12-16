@@ -20,7 +20,8 @@
 //   ACTIVE    override switch on, ESP32 levelling. On the ground (throttle at
 //             or below thr_airborne_us) it asks for no rotation at all, so a
 //             drone sitting on uneven ground can't wind Betaflight up.
-//   HANDBACK  the pilot gave full input on any axis, the ESP32 lost
+//   HANDBACK  a stop command is in force, the pilot gave full input on any
+//             axis, the ESP32 lost
 //             attitude or pilot-channel data, or the drone isn't getting any
 //             closer to its target (stall watchdog). Latched until the override
 //             switch is turned off. The pilot's sticks are passed through, or
@@ -77,6 +78,7 @@ typedef enum {
     HB_NO_RC,
     HB_NOT_SEEN_OFF,            // override was already on at power-up
     HB_NOT_RESPONDING,          // drone not getting closer to target (see stall_*)
+    HB_STOPPED,                 // stop command from the page or the button
 } hold_reason_t;
 
 typedef struct {
@@ -93,6 +95,7 @@ typedef struct {
 typedef struct {
     bool hold_allowed;          // false: never level, never send anything
     bool override_on;           // MSP OVERRIDE switch
+    bool stopped;               // stop command in force: never level (cmd.h)
     bool rc_fresh;              // pilot channels read recently
     bool att_fresh;             // attitude recent enough to trust
     float roll_deg, pitch_deg;  // measured attitude

@@ -26,9 +26,10 @@
 // (CH_STICK_ROLL / CH_STICK_PITCH, fc_decode.h) for us to read. See
 // docs/SETUP.md.
 //
-// LED (IO2): fast blink = no link to FC, on = levelling, slow blink = handed
-// back to the pilot, double blink = hold disabled (Betaflight too old or its
-// version unreadable, or tuning out of range), off = standby.
+// LED (IO2): fast blink = no link to FC yet (start-up only, or UART set-up
+// failed), on = levelling, slow blink = handed back to the pilot, double blink =
+// hold disabled (Betaflight too old or its version unreadable, or tuning out
+// of range), off = standby. A link lost later shows as off or slow blink.
 //
 // Tasks (budgets in docs/BUDGET.md):
 //   hold  core 1, prio 19: the 25 Hz control loop. It only records numbers
@@ -36,8 +37,10 @@
 //         extra blocking in the periodic loop.
 //   mon   core 1, prio 2: prints the serial status from that snapshot and
 //         supervises the control loop through the task watchdog.
+//   load  core 1, prio 1: asleep except during the bench overload test.
 //   Wi-Fi, lwIP, the web server and the telemetry sender stay on core 0 and
-//   only ever read the snapshot - telemetry sends nothing to the FC.
+//   only read the snapshot, and can ask for a stop or a smaller tilt through
+//   a queue (cmd_link.h). They never talk to the FC or engage the hold.
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -55,10 +58,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "cmd.h"
+#include "cmd_link.h"
 #include "diag.h"
 #include "fc_decode.h"
 #include "hold.h"
 #include "hold_cfg.h"
+#include "load_test.h"
 #include "msp.h"
 #include "telemetry.h"
 
@@ -78,6 +84,7 @@
 #define STALE_MS         150U       // data older than this is not trusted
 #define REPLY_WAIT_MS    30U        // both replies should be in by ~20 ms
 #define US_PER_MS        1000U
+#define CMDS_PER_CYCLE   8U         // at most this many host commands per cycle (= queue length)
 
 // The timing above is only what it says if each value is a whole number of
 // RTOS ticks (CONFIG_FREERTOS_HZ = 100: 10 ms).
@@ -177,9 +184,10 @@ static void blink_no_link_forever(void)
 }
 
 // Snapshot fields that are known before the loop runs.
-static telem_t idle_snapshot(void)
+static telem_t idle_snapshot(const cmd_state_t *cs)
 {
     telem_t t = {
+        .stopped = cs->stopped, .tilt_deg = cs->tilt_deg, .load_on = load_test_running(),
         .uptime_ms = xTaskGetTickCount() * portTICK_PERIOD_MS,
         .att_age_ms = -1, .rc_age_ms = -1,
         .boot_count = s_boot_count, .reset_reason = s_reset_reason,
@@ -187,9 +195,28 @@ static telem_t idle_snapshot(void)
     return t;
 }
 
+// Carry out waiting commands from the page or the stop button and answer each
+// one. Bounded, and never waits: an empty queue costs one check.
+static void run_commands(cmd_state_t *cs)
+{
+    cmd_msg_t m;
+    for (uint32_t i = 0U; (i < CMDS_PER_CYCLE) && cmd_link_receive(&m); i++) {
+        cmd_result_t res = cmd_apply(cs, &m);
+        if ((m.type == CMD_LOAD) && (res == CMD_RES_OK) && !load_test_set(m.value == 1U)) {
+            res = CMD_RES_BUSY;
+        }
+        const cmd_reply_t r = {
+            .type = m.type, .src = m.src, .id = m.id, .result = res,
+            .stopped = cs->stopped, .tilt_deg = cs->tilt_deg,
+            .latency_us = (uint32_t)(esp_timer_get_time() - m.t_us),
+        };
+        cmd_link_reply(&r);
+    }
+}
+
 // Before the periodic loop starts: logging here is fine (nothing to time
 // yet, the hold isn't running, and a missing FC is worth a line each try).
-static void wait_for_fc(void)
+static void wait_for_fc(cmd_state_t *cs)
 {
     uint8_t buf[MSP_MAX_PAYLOAD];
     uint8_t len = 0U;
@@ -200,10 +227,13 @@ static void wait_for_fc(void)
              (len >= FC_SETUP_MIN_LEN);
         if (!ok) {
             ESP_LOGW(TAG, "No reply from FC on UART6");
-            const telem_t t = idle_snapshot();
-            telemetry_publish(&t);
             for (uint32_t i = 0U; i < NO_LINK_BLINKS; i++) {
                 heartbeat();
+                run_commands(cs);
+                // Every pass, not once per retry: the page calls data that
+                // stands still for 0.5 s stale.
+                const telem_t t = idle_snapshot(cs);
+                telemetry_publish(&t);
                 led((i & 1U) != 0U);
                 vTaskDelay(pdMS_TO_TICKS(NO_LINK_BLINK_MS));
             }
@@ -254,7 +284,9 @@ static void control_task(void *arg)
         ESP_LOGE(TAG, "UART to FC failed (%s): hold disabled", esp_err_to_name(err));
         blink_no_link_forever();
     }
-    wait_for_fc();
+    cmd_state_t cmds;
+    cmd_state_init(&cmds, HOLD_CFG.max_pitch_stick_deg);
+    wait_for_fc(&cmds);
     const bool fc_ok = fc_hands_back_on_silence();
     const bool cfg_ok = hold_cfg_valid(&HOLD_CFG);
     if (!cfg_ok) {
@@ -262,6 +294,7 @@ static void control_task(void *arg)
     }
     const bool hold_allowed = fc_ok && cfg_ok;
 
+    hold_cfg_t cfg = HOLD_CFG;      // only the pitch tilt ever differs (cmd.h)
     hold_state_t st;
     hold_init(&st);
 
@@ -284,6 +317,8 @@ static void control_task(void *arg)
     link_stats_t link = {0};
     loop_timing_t timing;
     loop_timing_init(&timing);
+    loop_timing_t timing_load;      // cycles during the load test, kept apart
+    loop_timing_init(&timing_load);
     mode_log_t modes;
     mode_log_init(&modes);
     int64_t prev_start_us = 0;      // 0: no previous cycle yet
@@ -351,18 +386,21 @@ static void control_task(void *arg)
         }
         const TickType_t now = xTaskGetTickCount();
 
-        // 2. Control
+        // 2. Control. Commands last, so a stop acts on this very cycle.
+        run_commands(&cmds);
+        cfg.max_pitch_stick_deg = cmds.tilt_deg;
         hold_in_t in = {
             .hold_allowed = hold_allowed,
+            .stopped = cmds.stopped,
             .override_on = fc_override_on(rc.ovr_us),
             .rc_fresh = have_rc && fc_fresh(now, last_rc, stale_ticks),
             .att_fresh = have_att && fc_fresh(now, last_att, stale_ticks),
             .roll_deg = roll, .pitch_deg = pitch,
             .roll_us = rc.stick_roll_us, .pitch_us = rc.stick_pitch_us,
             .thr_us = rc.thr_us, .yaw_us = rc.yaw_us,
-            .dt_s = (float)LOOP_MS / 1000.0f,
+            .dt_s = (float)LOOP_MS / 1000.0f,   // nominal, not measured
         };
-        hold_out_t o = hold_step(&HOLD_CFG, &st, &in);
+        hold_out_t o = hold_step(&cfg, &st, &in);
 
         // 3. Send roll/pitch (exactly 2 channels, so throttle can never be
         //    touched even if the override mask were set wider). With send
@@ -394,6 +432,7 @@ static void control_task(void *arg)
             .uptime_ms = now_ms,
             .fc_link = in.att_fresh || in.rc_fresh,
             .hold_allowed = hold_allowed,
+            .stopped = cmds.stopped, .tilt_deg = cmds.tilt_deg,
             .out = o,
             .roll_deg = roll, .pitch_deg = pitch,
             .i_roll = st.i_roll, .i_pitch = st.i_pitch, .stall_s = st.stall_s,
@@ -404,6 +443,7 @@ static void control_task(void *arg)
             .loop_ms = loop_ms,
             .link = link,
             .timing = timing,       // up to the previous cycle
+            .timing_load = timing_load, .load_on = load_test_running(),
             .modes = modes,
             .boot_count = s_boot_count, .reset_reason = s_reset_reason,
         });
@@ -424,7 +464,7 @@ static void control_task(void *arg)
         const uint32_t exec_us = (uint32_t)(esp_timer_get_time() - start_us);
         const uint32_t period_us = (prev_start_us != 0) ? (uint32_t)(start_us - prev_start_us) : 0U;
         prev_start_us = start_us;
-        loop_timing_add(&timing, exec_us, period_us, LOOP_MS * US_PER_MS);
+        loop_timing_add(load_test_running() ? &timing_load : &timing, exec_us, period_us, LOOP_MS * US_PER_MS);
 
         if (xTaskDelayUntil(&wake, loop_ticks) == pdFALSE) {
             // The cycle overran its period: no catch-up burst, just start a
@@ -526,6 +566,13 @@ static void print_timing_and_memory(const telem_t *t)
              (tm->exec_us.n > 0U) ? tm->exec_us.min : 0U, stat_avg(&tm->exec_us), tm->exec_us.max,
              stat_avg(&tm->period_us), tm->max_jitter_us, tm->deadline_misses, t->link.overruns,
              t->link.rx_att, t->link.rx_rc);
+    const loop_timing_t *tl = &t->timing_load;
+    if (tl->exec_us.n > 0U) {
+        ESP_LOGI(TAG, "under load: exec min/avg/max %" PRIu32 "/%" PRIu32 "/%" PRIu32 " us, max jitter %" PRIu32
+                      " us, %" PRIu32 " deadline misses in %" PRIu32 " cycles",
+                 tl->exec_us.min, stat_avg(&tl->exec_us), tl->exec_us.max, tl->max_jitter_us,
+                 tl->deadline_misses, tl->exec_us.n);
+    }
     // Stack high-water marks are in bytes on ESP-IDF.
     ESP_LOGI(TAG, "memory: heap free %" PRIu32 " min %" PRIu32 " largest %u; stack free hold %u mon %u telem %"
                   PRIu32 "; boot #%" PRIu32 " (%s)",
@@ -533,6 +580,13 @@ static void print_timing_and_memory(const telem_t *t)
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
              (unsigned)uxTaskGetStackHighWaterMark(s_control_task), (unsigned)uxTaskGetStackHighWaterMark(NULL),
              telemetry_sender_stack_free(), t->boot_count, reset_reason_name(t->reset_reason));
+}
+
+// Commands show up here too, so the serial log explains a hand-back.
+static void print_commands(const telem_t *t, uint32_t dropped)
+{
+    ESP_LOGI(TAG, "commands: %s, pitch tilt limit %.1f deg, %" PRIu32 " dropped",
+             t->stopped ? "STOPPED" : "hold allowed", (double)t->tilt_deg, dropped);
 }
 
 // Supervisor: this task, not the control task, is subscribed to the task
@@ -553,6 +607,9 @@ static void monitor_task(void *arg)
     link_stats_t link_logged = {0};
     uint32_t last_uptime = 0U;
     uint32_t stalled_for = 0U;
+    bool stopped_seen = false;
+    uint32_t tilt_seen = (uint32_t)(HOLD_CFG.max_pitch_stick_deg * 10.0f);      // tenths
+    uint32_t dropped_seen = 0U;
     unsigned hb_seen = atomic_load_explicit(&s_heartbeat, memory_order_relaxed);
     const esp_err_t wdt = esp_task_wdt_add(NULL);
     if (wdt != ESP_OK) {
@@ -565,6 +622,15 @@ static void monitor_task(void *arg)
         }
         telemetry_latest(&t);
         print_mode_changes(&t, &modes_seen);
+        const uint32_t tilt = (uint32_t)((t.tilt_deg * 10.0f) + 0.5f);
+        const uint32_t dropped = cmd_link_dropped();
+        if ((t.uptime_ms > 0U) &&
+            ((t.stopped != stopped_seen) || (tilt != tilt_seen) || (dropped != dropped_seen))) {
+            print_commands(&t, dropped);
+            stopped_seen = t.stopped;
+            tilt_seen = tilt;
+            dropped_seen = dropped;
+        }
 
         const bool running = t.timing.exec_us.n > 0U;   // control loop has started
         if (running && (t.uptime_ms != last_uptime)) {
@@ -618,6 +684,12 @@ void app_main(void)
     // entirely invisible to it: flash/NVS operations at boot (NVS init, PHY
     // calibration data) can briefly stall both cores.
     led_init();
+    // Queues before the tasks that use them. Called here, on core 0, so the
+    // button's interrupt also runs there, away from the control loop.
+    const esp_err_t cerr = cmd_link_init();
+    if (cerr != ESP_OK) {
+        ESP_LOGE(TAG, "Command queues or stop button failed (%s): hold unaffected", esp_err_to_name(cerr));
+    }
     if (xTaskCreatePinnedToCore(control_task, "hold", CONTROL_STACK, NULL,
                                 CONTROL_PRIO, &s_control_task, CONTROL_CORE) != pdPASS) {
         ESP_LOGE(TAG, "Could not start the control task: hold disabled");
@@ -629,6 +701,9 @@ void app_main(void)
     if (xTaskCreatePinnedToCore(monitor_task, "mon", MON_STACK, NULL,
                                 MON_PRIO, NULL, MON_CORE) != pdPASS) {
         ESP_LOGE(TAG, "Could not start the monitor task: no serial status, no watchdog");
+    }
+    if (load_test_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Load test not available");
     }
     telemetry_start();
 }

@@ -60,6 +60,8 @@ static telem_t distinct(void)
         .timing = {.exec_us = {.n = 5, .min = 800, .max = 1234, .sum = 5000}, .deadline_misses = 3},
         .link = {.overruns = 2, .bad_crc = 77},
         .boot_count = 9, .reset_reason = 4,
+        .stopped = true, .tilt_deg = 2.5f,
+        .load_on = true, .timing_load = {.exec_us = {.n = 1, .max = 2345}, .deadline_misses = 6},
     };
     return t;
 }
@@ -90,7 +92,7 @@ static void test_exact_output(void)
         "\"iroll\":0.50,\"ipitch\":-0.75,\"stall\":0.12,\"rcroll\":1490,\"rcpitch\":1512,"
         "\"thr\":1300,\"yaw\":1501,\"ovr\":2000,\"sroll\":1502,\"spitch\":1600,"
         "\"aatt\":12,\"arc\":-1,\"loop\":40,"
-        "\"exmax\":1234,\"miss\":3,\"orun\":2,\"boot\":9,\"rst\":4}";
+        "\"exmax\":1234,\"miss\":3,\"orun\":2,\"boot\":9,\"rst\":4,\"stop\":true,\"tilt\":2.50,\"load\":true,\"lexmax\":2345,\"lmiss\":6}";
     CHECK(n == (int)strlen(want));
     CHECK(!strcmp(buf, want));
     if (strcmp(buf, want)) printf("got:  %s\nwant: %s\n", buf, want);
@@ -151,7 +153,7 @@ static void test_worst_case_fits(void)
 {
     char buf[4096];
     int worst = 0;
-    for (int r = HB_NONE; r <= HB_NOT_RESPONDING; r++) {
+    for (int r = HB_NONE; r <= HB_STOPPED; r++) {
         telem_t t = {
             .uptime_ms = UINT32_MAX, .fc_link = false, .hold_allowed = false,
             .out = {.mode = HOLD_HANDBACK, .reason = (hold_reason_t)r, .send = false,
@@ -166,6 +168,8 @@ static void test_worst_case_fits(void)
             .timing = {.exec_us = {.n = 1, .max = UINT32_MAX}, .deadline_misses = UINT32_MAX},
             .link = {.overruns = UINT32_MAX},
             .boot_count = UINT32_MAX, .reset_reason = UINT8_MAX,
+            .stopped = false, .tilt_deg = -1e30f, .load_on = false,
+            .timing_load = {.exec_us = {.n = 1, .max = UINT32_MAX}, .deadline_misses = UINT32_MAX},
         };
         int n = telem_json(&t, UINT32_MAX, buf, sizeof buf);
         CHECK(n > 0);
