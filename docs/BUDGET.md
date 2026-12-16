@@ -1,7 +1,9 @@
 # RAM and timing budgets
 
-**Nothing in this file has been measured on the drone yet.** Every
-"measured" column is empty until the firmware has run on the FireBeetle. The
+**The control loop has not been measured yet.** The only measured values
+here are stack and heap readings from the 2026-12-11 boot log, taken with the
+flight controller unpowered: the periodic loop never ran, so treat them as a
+best case and take them again with the FC connected. The
 other numbers come from the source, from line-rate arithmetic, or from the
 framework's configuration. The rule from the lectures: keep at least 25%
 headroom on every budget, and keep the budget in the repository next to the
@@ -30,15 +32,15 @@ fields `exmax`, `miss` and `orun` carry the same timing numbers to the page.
 
 | Item | Size (bytes) | How it was sized | Measured |
 |---|---|---|---|
-| `hold` task stack (control loop) | 6144 | one 296 B snapshot built for publishing, 64 B reply buffer, 264 B MSP parser inside `msp_read_reply`, hold state; start-up `ESP_LOGx` calls (printf with floats, ~1.5-2 kB). Roughly 2.5 kB estimated, so over 25% headroom | free: _to be measured_ |
-| `mon` task stack (serial monitor + watchdog) | 4096 | `ESP_LOGx` with floats (~1.5-2 kB); the snapshot copy is static, not on the stack | free: _to be measured_ |
-| `telem` task stack (10 Hz sender) | 3072 | only queues work for the HTTP server; no snapshot copy | free: _to be measured_ |
+| `hold` task stack (control loop) | 6144 | one 296 B snapshot built for publishing, 64 B reply buffer, 264 B MSP parser inside `msp_read_reply`, hold state; start-up `ESP_LOGx` calls (printf with floats, ~1.5-2 kB). Roughly 2.5 kB estimated, so over 25% headroom | free: 3864 (FC unpowered, loop not running) |
+| `mon` task stack (serial monitor + watchdog) | 4096 | `ESP_LOGx` with floats (~1.5-2 kB); the snapshot copy is static, not on the stack | free: 3028 (FC unpowered) |
+| `telem` task stack (10 Hz sender) | 3072 | only queues work for the HTTP server; no snapshot copy | free: 1964 (FC unpowered) |
 | HTTP server task stack | 4096 | ESP-IDF default (`HTTPD_DEFAULT_CONFIG`); `ws_broadcast`'s snapshot and JSON are static, not on this stack | not reported (no cheap task handle) |
 | UART2 RX ring buffer | 512 | ~60 bytes come back per cycle; flushed every cycle | n/a |
 | UART2 TX buffer | 0 | writes go straight into the 128-byte hardware FIFO; frames are at most 70 bytes | n/a |
 | Telemetry JSON buffer (static) | 704 | worst case 540 bytes + NUL (host test), 30% headroom | checked by host test |
 | Snapshot `telem_t` | 296 each | 4 copies: published (`s_latest`), sender, monitor, and a temporary on the control stack | n/a |
-| Wi-Fi, lwIP, event loop, HTTP server internals | framework | allocated by ESP-IDF at start-up; our code allocates nothing after that | `heap free` / `min` / `largest` |
+| Wi-Fi, lwIP, event loop, HTTP server internals | framework | allocated by ESP-IDF at start-up; our code allocates nothing after that | free: about 201 kB (FC unpowered); `min` / `largest` _to be measured_ |
 
 Headroom check, once measured: for each stack, (configured - used) /
 configured must be at least 25%; for the heap, `min` should stay well above
@@ -68,7 +70,7 @@ work, so a core-0 overload delays telemetry, never the hold.
 | Part | Time | CPU or blocked |
 |---|---|---|
 | Send two requests (2 x 6 bytes) | 1.04 ms on the wire | CPU only to fill the FIFO; the wire time overlaps the wait below |
-| Wait for both replies | at most 30 ms (`REPLY_WAIT_MS`); typically ~20 ms (Betaflight answers one command per 10 ms) | **blocked**, not CPU: the driver wakes the task per byte |
+| Wait for both replies | at most 30 ms (`REPLY_WAIT_MS`); typically ~20 ms (Betaflight answers one command per 10 ms) | **blocked**, not CPU: the driver's interrupt wakes the task once the line has been idle for 10 byte times (~0.87 ms) or 120 bytes are waiting, so about once per reply |
 | Replies on the wire: attitude 12 bytes, RC ~42 bytes (16-18 channels) | 1.04 ms + ~3.6 ms | inside the wait |
 | Parse ~54 bytes, decode, `hold_step` (two 30-step bisections), publish | _to be measured_ | CPU |
 | Send `MSP_SET_RAW_RC` (10 bytes) | 0.87 ms on the wire | CPU only to fill the FIFO |

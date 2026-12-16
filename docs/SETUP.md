@@ -12,7 +12,7 @@ is held level. Throttle, yaw, ARM and all switches stay with the pilot.
 | Full input on any axis (last 10% of roll, pitch or yaw travel, or full throttle up) | ESP32 passes the pilot's sticks straight through. Latched until the override switch is turned off and on again |
 | ESP32 loses attitude data (stale, or not a number) | Same as full input |
 | Drone stays more than 3° off target without getting 1° closer for 1.5 s (sitting on a table with the throttle up, snagged, held, or turning the wrong way) | Same as full input |
-| ESP32 can't read the pilot's channels (incl. missing ch9/ch10 copies) | ESP32 stops sending; Betaflight returns roll/pitch to the radio after 300 ms |
+| ESP32 can't read the pilot's channels (no channel data for 150 ms, or ch9/ch10 absent or outside 800-2200 µs) | ESP32 stops sending; Betaflight returns roll/pitch to the radio 300 ms after the last command, so up to about 450 ms after the last good channel data |
 | ESP32 dies, hangs or loses power | Same: Betaflight returns roll/pitch to the radio after 300 ms |
 | ESP32 reboots with override on | It does not re-engage until the override switch has been off once |
 
@@ -77,18 +77,22 @@ Use an ExpressLRS packet rate with full-resolution channels (e.g.
 ch6–12 are very coarse and update slowly.
 
 Check in Betaflight's Receiver tab that ch9/ch10 follow the roll/pitch
-sticks, and that ch6 moves with the override switch.
+sticks, and that ch6 moves with the override switch. **Don't skip this: the
+firmware can't detect a missing or wrong mix.** An unmixed channel most likely
+sits near 1500 µs, which looks like a centred stick, so after a hand-back you
+would have no roll or pitch until the override switch is off.
 
 ## Bench test (props off)
 
 1. Battery in, ESP32 running. LED: off = standby, on = levelling,
    slow blink = handed back, double blink = hold disabled (Betaflight too
    old or its version unreadable, or tuning out of range; the ESP32 then
-   sends nothing), fast blink = no link to the flight controller.
+   sends nothing), fast blink = no link to the flight controller
+   yet (start-up only: if the link drops later, the LED is off or slow-blinks).
 2. Receiver tab, override switch off: ch1/ch2 follow the sticks.
 3. Override on, drone held level: ch1/ch2 sit near 1500. Tilt the drone by
    hand and ch1/ch2 move in the direction that would rotate it back (about
-   ±35 µs for 2.5°, up to ±~100 µs at the 60°/s cap). The roll stick has no
+   ±35 µs for 2.5°, up to ±132 µs at the 60°/s cap). The roll stick has no
    effect; the pitch stick shifts the target by up to ~4.5°.
    (This step needs throttle above 1150 µs to see corrections; at the bottom
    the ESP32 sends 1500/1500 on purpose.)

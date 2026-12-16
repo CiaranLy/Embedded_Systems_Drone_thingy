@@ -26,9 +26,10 @@
 // (CH_STICK_ROLL / CH_STICK_PITCH, fc_decode.h) for us to read. See
 // docs/SETUP.md.
 //
-// LED (IO2): fast blink = no link to FC, on = levelling, slow blink = handed
-// back to the pilot, double blink = hold disabled (Betaflight too old or its
-// version unreadable, or tuning out of range), off = standby.
+// LED (IO2): fast blink = no link to FC yet (start-up only, or UART set-up
+// failed), on = levelling, slow blink = handed back to the pilot, double blink =
+// hold disabled (Betaflight too old or its version unreadable, or tuning out
+// of range), off = standby. A link lost later shows as off or slow blink.
 //
 // Tasks (budgets in docs/BUDGET.md):
 //   hold  core 1, prio 19: the 25 Hz control loop. It only records numbers
@@ -360,7 +361,7 @@ static void control_task(void *arg)
             .roll_deg = roll, .pitch_deg = pitch,
             .roll_us = rc.stick_roll_us, .pitch_us = rc.stick_pitch_us,
             .thr_us = rc.thr_us, .yaw_us = rc.yaw_us,
-            .dt_s = (float)LOOP_MS / 1000.0f,
+            .dt_s = (float)LOOP_MS / 1000.0f,   // nominal, not measured
         };
         hold_out_t o = hold_step(&HOLD_CFG, &st, &in);
 

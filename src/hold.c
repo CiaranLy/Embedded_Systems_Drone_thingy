@@ -202,7 +202,8 @@ static hold_reason_t full_input(const hold_cfg_t *cfg, const hold_in_t *in)
 }
 
 // Attitude usable for levelling: recent, finite, and a loop period that the
-// integral and the stall timer can trust. Anything else hands back.
+// integral and the stall timer can trust. Anything else hands back. (The
+// firmware passes the constant nominal period, so there dt can't fail this.)
 static bool attitude_ok(const hold_in_t *in)
 {
     bool dt_ok = (isfinite(in->dt_s) != 0) && (in->dt_s > 0.0f) && (in->dt_s <= 1.0f);
