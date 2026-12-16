@@ -175,6 +175,7 @@ top of `src/telemetry.c`.
 | **Allow hold** | `allow <id>` | Removes the block. The hold engages only when the pilot turns the override switch off and on |
 | **Set tilt** | `tilt <id> <tenths>` | Tilt at full pitch stick, 0 to 5.0° (never above the value in `src/hold_cfg.h`) |
 | **Run load test** | `load <id> <0\|1>` | Bench only. A priority 1 task uses all spare time on core 1 for 30 s; loop timing is recorded separately for it (page and `/stats`) |
+| **Test stop interrupt** | `isr <id>` | Pulls IO25 low inside the chip for 10 µs, so the stop input's real interrupt fires with nothing wired to it. Ends in a stop, like the button |
 
 Commands can only take authority away from the ESP32; none of them engages
 the hold. Each one travels through a queue to the control loop, which answers

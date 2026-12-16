@@ -66,6 +66,8 @@ bool cmd_parse(const char *text, size_t len, cmd_msg_t *out)
         type = CMD_TILT;
     } else if (take_word(text, len, &pos, "load")) {
         type = CMD_LOAD;
+    } else if (take_word(text, len, &pos, "isr")) {
+        type = CMD_ISR_TEST;
     } else {
         return false;
     }
@@ -108,6 +110,7 @@ cmd_result_t cmd_apply(cmd_state_t *s, const cmd_msg_t *m)
             res = CMD_RES_RANGE;
         }
         break;
+    case CMD_ISR_TEST:
     default:
         res = CMD_RES_BAD;
         break;
@@ -130,6 +133,9 @@ static const char *type_name(cmd_type_t t)
         break;
     case CMD_LOAD:
         s = "load";
+        break;
+    case CMD_ISR_TEST:
+        s = "isr";
         break;
     default:
         s = "?";

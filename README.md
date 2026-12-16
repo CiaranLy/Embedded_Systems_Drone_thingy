@@ -31,7 +31,9 @@ Wi-Fi, TCP/IP and the web server also run on core 0, away from the control loop.
 
 - **Queues:** commands from the phone page and the stop button reach `hold`
   through one queue; its replies go back through another.
-- **Interrupts:** the stop button's ISR timestamps the press and queues a stop.
+- **Interrupts:** the stop input's ISR (IO25) timestamps the edge and queues a
+  stop. A button can be wired to it; the phone page can also fire it from
+  inside the chip.
   The ESP-IDF UART driver's ISR receives the flight controller's replies.
 - **Fail-safe:** if the ESP32 stops sending, Betaflight 2026.6 or later returns
   roll and pitch to the pilot after 300 ms. On older versions the firmware

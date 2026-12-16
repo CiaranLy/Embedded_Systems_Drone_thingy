@@ -10,6 +10,9 @@
 //   allow <id>           let the pilot's switch engage the hold again
 //   tilt <id> <tenths>   tilt at full pitch stick, 0.1 deg units (0..50)
 //   load <id> <0|1>      stop/start the 30 s CPU overload test (load_test.h)
+//   isr <id>             fire the stop input's interrupt without any wiring
+//                        (cmd_link_fire_stop_isr); the stop it causes is
+//                        answered separately, with "src":"button"
 // <id> is any number 0..4294967295; the reply carries it back.
 // ESP32 -> host, one JSON object per command:
 //   {"ack":<id>,"cmd":"tilt","src":"page","res":"ok","stopped":false,
@@ -29,7 +32,7 @@
 #define CMD_TEXT_MAX 32U        // longest command message accepted, bytes
 #define CMD_JSON_MAX 192U       // buffer for one reply, terminator included
 
-typedef enum { CMD_STOP, CMD_ALLOW, CMD_TILT, CMD_LOAD } cmd_type_t;
+typedef enum { CMD_STOP, CMD_ALLOW, CMD_TILT, CMD_LOAD, CMD_ISR_TEST } cmd_type_t;
 typedef enum { CMD_SRC_PAGE, CMD_SRC_BUTTON } cmd_src_t;
 typedef enum { CMD_RES_OK, CMD_RES_RANGE, CMD_RES_BUSY, CMD_RES_BAD } cmd_result_t;
 
@@ -66,7 +69,8 @@ void cmd_state_init(cmd_state_t *s, float tilt_max_deg);
 bool cmd_parse(const char *text, size_t len, cmd_msg_t *out);
 
 // Carry out one command. CMD_LOAD is only checked here: the caller starts or
-// stops the test.
+// stops the test. CMD_ISR_TEST never gets this far (the web server task fires
+// the interrupt itself), so it is refused as CMD_RES_BAD.
 cmd_result_t cmd_apply(cmd_state_t *s, const cmd_msg_t *m);
 
 // Format a reply. Returns its length, or -1 if it did not fit.
