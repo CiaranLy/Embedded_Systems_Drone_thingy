@@ -1,6 +1,7 @@
 #include "hold.h"
 
 #include <math.h>
+#include <stddef.h>
 
 // ---- Channel and stick geometry (us) ----------------------------------------
 #define CH_VALID_MIN_US      800U       // outside 800..2200: missing / not mapped
