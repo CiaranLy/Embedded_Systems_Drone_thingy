@@ -131,7 +131,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const DEMO = !/^https?:$/.test(location.protocol) || location.search.includes("demo");  // opened from disk
-const OVERRIDE_ON_US = 1700;          // must match src/main.c
+const OVERRIDE_ON_US = 1700;          // must match src/fc_decode.h
 const STALE_MS = 500;                 // no sample, or no control-loop progress, for this long = stale
 
 let last = null, lastAt = 0, ws = null;
