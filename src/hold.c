@@ -258,12 +258,12 @@ hold_out_t hold_step(const hold_cfg_t *cfg, hold_state_t *st, const hold_in_t *i
 
     // ---- Outputs ----------------------------------------------------------
     if (st->mode == HOLD_ACTIVE) {
-        float sr = hold_stick_norm(in->roll_us, cfg->deadband);
-        float sp = hold_stick_norm(in->pitch_us, cfg->deadband);
-        o.target_roll = sr * cfg->max_roll_stick_deg;
-        o.target_pitch = sp * cfg->max_pitch_stick_deg;
-        float er = o.target_roll - in->roll_deg;
-        float ep = o.target_pitch - in->pitch_deg;
+        float roll_stick = hold_stick_norm(in->roll_us, cfg->deadband);
+        float pitch_stick = hold_stick_norm(in->pitch_us, cfg->deadband);
+        o.target_roll = roll_stick * cfg->max_roll_stick_deg;
+        o.target_pitch = pitch_stick * cfg->max_pitch_stick_deg;
+        float roll_error = o.target_roll - in->roll_deg;
+        float pitch_error = o.target_pitch - in->pitch_deg;
 
         bool airborne = hold_ch_valid(in->thr_us) && (in->thr_us > cfg->thr_airborne_us);
         if (!airborne) {
@@ -276,27 +276,27 @@ hold_out_t hold_step(const hold_cfg_t *cfg, hold_state_t *st, const hold_in_t *i
             // Anti-windup: the integral is only for small steady leans. It
             // builds only near the target and while the demand isn't capped;
             // otherwise a big recovery stores it up and overshoots level.
-            if ((fabs_(er) < cfg->i_zone_deg) && (fabs_((cfg->kp * er) + st->i_roll) < cfg->max_rate_dps)) {
-                st->i_roll = clampf(st->i_roll + (cfg->ki * er * in->dt_s), -cfg->i_max_dps, cfg->i_max_dps);
+            if ((fabs_(roll_error) < cfg->i_zone_deg) && (fabs_((cfg->kp * roll_error) + st->i_roll) < cfg->max_rate_dps)) {
+                st->i_roll = clampf(st->i_roll + (cfg->ki * roll_error * in->dt_s), -cfg->i_max_dps, cfg->i_max_dps);
             }
-            if ((fabs_(ep) < cfg->i_zone_deg) && (fabs_((cfg->kp * ep) + st->i_pitch) < cfg->max_rate_dps)) {
-                st->i_pitch = clampf(st->i_pitch + (cfg->ki * ep * in->dt_s), -cfg->i_max_dps, cfg->i_max_dps);
+            if ((fabs_(pitch_error) < cfg->i_zone_deg) && (fabs_((cfg->kp * pitch_error) + st->i_pitch) < cfg->max_rate_dps)) {
+                st->i_pitch = clampf(st->i_pitch + (cfg->ki * pitch_error * in->dt_s), -cfg->i_max_dps, cfg->i_max_dps);
             }
-            o.rate_roll = clampf((cfg->kp * er) + st->i_roll, -cfg->max_rate_dps, cfg->max_rate_dps);
-            o.rate_pitch = clampf((cfg->kp * ep) + st->i_pitch, -cfg->max_rate_dps, cfg->max_rate_dps);
+            o.rate_roll = clampf((cfg->kp * roll_error) + st->i_roll, -cfg->max_rate_dps, cfg->max_rate_dps);
+            o.rate_pitch = clampf((cfg->kp * pitch_error) + st->i_pitch, -cfg->max_rate_dps, cfg->max_rate_dps);
 
             // Not-responding watchdog. A flying drone closes a few degrees of
             // error in well under a second; if it stays off target without
             // getting any closer, it isn't following us. This catches a drone
             // sitting on a table with the throttle up, which would otherwise
             // let Betaflight's rate loop wind up to full motor power.
-            float e = (fabs_(er) > fabs_(ep)) ? fabs_(er) : fabs_(ep);
-            if (e <= cfg->stall_err_deg) {
+            float worst_error = (fabs_(roll_error) > fabs_(pitch_error)) ? fabs_(roll_error) : fabs_(pitch_error);
+            if (worst_error <= cfg->stall_err_deg) {
                 stall_reset(st);
-            } else if (!st->stall_running || (e < (st->stall_ref_deg - cfg->stall_progress_deg))) {
+            } else if (!st->stall_running || (worst_error < (st->stall_ref_deg - cfg->stall_progress_deg))) {
                 st->stall_running = true;         // (re)start the window from here
                 st->stall_s = in->dt_s;
-                st->stall_ref_deg = e;
+                st->stall_ref_deg = worst_error;
             } else {
                 st->stall_s += in->dt_s;
             }
