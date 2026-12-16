@@ -6,15 +6,19 @@
 #include <stddef.h>
 
 #include "driver/gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
 // Push button between this pin and GND (silkscreen D2). Internal pull-up, so
-// with nothing connected it never fires. Not a strapping pin.
+// with nothing connected it never fires. Not a strapping pin. The output side
+// is open-drain and normally released: it can only pull low, like the button
+// does, so a wire to GND is always safe.
 #define STOP_BUTTON_PIN     GPIO_NUM_25
 // Edges closer together than this are contact bounce.
 #define STOP_DEBOUNCE_US    200000
+#define SELF_TEST_PULSE_US  10U
 // The control task empties the command queue every 40 ms.
 #define CMD_QUEUE_LEN       8U
 #define REPLY_QUEUE_LEN     8U
@@ -22,6 +26,7 @@
 static QueueHandle_t s_commands;
 static QueueHandle_t s_replies;
 static atomic_uint s_dropped;
+static bool s_button_ready;         // set before the tasks start, then only read
 
 static void count_drop(void)
 {
@@ -51,11 +56,12 @@ static esp_err_t button_init(void)
 {
     const gpio_config_t io = {
         .pin_bit_mask = 1ULL << (unsigned)STOP_BUTTON_PIN,
-        .mode = GPIO_MODE_INPUT,
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_NEGEDGE,
     };
+    (void)gpio_set_level(STOP_BUTTON_PIN, 1U);      // released before it becomes an output
     esp_err_t err = gpio_config(&io);
     if (err == ESP_OK) {
         err = gpio_install_isr_service(0);
@@ -63,6 +69,7 @@ static esp_err_t button_init(void)
     if (err == ESP_OK) {
         err = gpio_isr_handler_add(STOP_BUTTON_PIN, stop_button_isr, NULL);
     }
+    s_button_ready = (err == ESP_OK);
     return err;
 }
 
@@ -100,6 +107,19 @@ void cmd_link_reply(const cmd_reply_t *r)
 bool cmd_link_next_reply(cmd_reply_t *out)
 {
     return (s_replies != NULL) && (xQueueReceive(s_replies, out, 0U) == pdTRUE);
+}
+
+bool cmd_link_fire_stop_isr(void)
+{
+    if (!s_button_ready) {
+        return false;
+    }
+    // The falling edge is latched by the GPIO hardware, so the pulse only has
+    // to be long enough for the pin to follow.
+    (void)gpio_set_level(STOP_BUTTON_PIN, 0U);
+    esp_rom_delay_us(SELF_TEST_PULSE_US);
+    (void)gpio_set_level(STOP_BUTTON_PIN, 1U);
+    return true;
 }
 
 uint32_t cmd_link_dropped(void)

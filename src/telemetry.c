@@ -203,6 +203,11 @@ static esp_err_t ws_handler(httpd_req_t *req)
     cmd_msg_t m = {.type = CMD_STOP, .src = CMD_SRC_PAGE, .t_us = now};
     if (!cmd_parse((const char *)buf, f.len, &m)) {
         err = reply_now(req, &m, CMD_RES_BAD);
+    } else if (m.type == CMD_ISR_TEST) {
+        // Fired from here, not from the control task, so the stop takes the
+        // same path as a real press: ISR, queue, next control cycle.
+        ESP_LOGI(TAG, "page command: fire the stop interrupt");
+        err = reply_now(req, &m, cmd_link_fire_stop_isr() ? CMD_RES_OK : CMD_RES_BUSY);
     } else if (!cmd_link_send(&m)) {
         err = reply_now(req, &m, CMD_RES_BUSY);
     } else {

@@ -22,6 +22,7 @@ static void test_parse_good(void)
     CHECK(parse("allow 4294967295", &m) && m.type == CMD_ALLOW && m.id == UINT32_MAX);
     CHECK(parse("tilt 7 25", &m) && m.type == CMD_TILT && m.id == 7 && m.value == 25);
     CHECK(parse("load 8 1", &m) && m.type == CMD_LOAD && m.id == 8 && m.value == 1);
+    CHECK(parse("isr 9", &m) && m.type == CMD_ISR_TEST && m.id == 9);
     CHECK(parse("tilt 0 0", &m) && m.id == 0 && m.value == 0);
     CHECK(cmd_parse("stop 12garbage", 7, &m) && m.id == 12);      // len counts, not a NUL
 }
@@ -30,7 +31,7 @@ static void test_parse_bad_leaves_output_alone(void)
 {
     const char *bad[] = {"", "stop", "stop ", "stop x", "stop 1 ", "stop 1 2", " stop 1", "STOP 1", "stop  1",
                          "stopp 1", "stop -1", "stop 4294967296", "stop 99999999999999999999", "tilt 1",
-                         "tilt 1 ", "tilt 1 -5", "tilt 1 2.5", "tilt 1 25 3", "load 1", "load 1 on", "go 1", "{\"cmd\":\"stop\"}",
+                         "tilt 1 ", "tilt 1 -5", "tilt 1 2.5", "tilt 1 25 3", "load 1", "load 1 on", "isr", "isr 1 2", "go 1", "{\"cmd\":\"stop\"}",
                          "tilt 0000000000000000000000000001 5"};
     for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         cmd_msg_t m = {.type = CMD_TILT, .id = 77, .value = 88};
@@ -65,6 +66,8 @@ static void test_apply(void)
     CHECK(cmd_apply(&s, &load) == CMD_RES_OK && !s.stopped && NEAR(s.tilt_deg, 5.0f));
     load.value = 2;
     CHECK(cmd_apply(&s, &load) == CMD_RES_RANGE);
+    const cmd_msg_t isr = {.type = CMD_ISR_TEST};              // not the control task's business
+    CHECK(cmd_apply(&s, &isr) == CMD_RES_BAD && !s.stopped);
     const cmd_msg_t odd = {.type = (cmd_type_t)99};
     CHECK(cmd_apply(&s, &odd) == CMD_RES_BAD && !s.stopped);
 }

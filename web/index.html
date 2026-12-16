@@ -81,6 +81,8 @@
   <section class="panel row">
     <button id="loadbtn">Run load test</button>
     <span class="note" id="loadnote"></span>
+    <button id="isrbtn">Test stop interrupt</button>
+    <span class="note" id="isrnote">Pulls pin IO25 low inside the chip, so the real interrupt fires. Stops the hold.</span>
   </section>
 
   <section class="panel">
@@ -206,6 +208,7 @@ const COLS = ["seq","t","link","ok","mode","why","send","roll","pitch","troll","
 const REPLY_MS = 1500;                // no answer from the control loop by then = say so
 let cmdId = Math.floor(Math.random() * 1e9);   // random start, so two phones don't mix up replies
 const waiting = new Map();            // id -> timeout
+let isrTimer = 0;                     // running while the interrupt's stop is awaited
 let tiltTouched = false;              // don't move the slider while it is being set
 
 function note(s) { $("cmdnote").textContent = s; }
@@ -226,10 +229,15 @@ function onReply(r) {
   const mine = waiting.has(r.ack) && r.src === "page";
   if (mine) { clearTimeout(waiting.get(r.ack)); waiting.delete(r.ack); }
   if (!mine && r.src !== "button") return;      // another phone's command: the state shows in the samples
+  if (r.src === "button") { clearTimeout(isrTimer); isrTimer = 0; }
   const ms = " (acted on in " + (r.us / 1000).toFixed(1) + " ms)";
   if (r.res === "range") note("Tilt not allowed: the limit stays at " + r.tilt.toFixed(1) + "°.");
   else if (r.res !== "ok") note("Command refused (" + r.res + "). Try again.");
-  else if (r.src === "button") note("Stop button pressed" + ms + ".");
+  else if (r.src === "button") note("Stop interrupt fired on IO25" + ms + ". The hold stays off until you allow it.");
+  else if (r.cmd === "isr") {
+    note("Interrupt triggered, waiting for the control loop…");
+    isrTimer = setTimeout(() => note("The interrupt was triggered but no stop arrived. Is IO25 held low?"), REPLY_MS);
+  }
   else if (r.cmd === "stop") note("Stopped" + ms + ". The hold stays off until you allow it.");
   else if (r.cmd === "allow") note("Allowed" + ms + ". Turn the override switch off and on to hold.");
   else if (r.cmd === "load") note("Load test command accepted" + ms + ".");
@@ -240,6 +248,7 @@ $("stopbtn").onclick = () => sendCmd("stop");
 $("allowbtn").onclick = () => sendCmd("allow");
 $("tiltbtn").onclick = () => sendCmd("tilt", $("tilt").value);
 $("loadbtn").onclick = () => sendCmd("load", last && last.load ? 0 : 1);
+$("isrbtn").onclick = () => sendCmd("isr");
 $("tilt").oninput = () => { tiltTouched = true; $("tiltv").textContent = ($("tilt").value / 10).toFixed(1) + "°"; };
 
 function showCommands(d) {
@@ -332,6 +341,11 @@ $("recbtn").onclick = () => {
 
 const demoState = { stop: false, tilt: 5 };
 function demoCmd(id, verb, arg) {
+  if (verb === "isr") {
+    onReply({ ack: id, cmd: "isr", src: "page", res: "ok", stopped: demoState.stop, tilt: demoState.tilt, us: 0 });
+    setTimeout(() => { demoState.stop = true; onReply({ ack: 0, cmd: "stop", src: "button", res: "ok", stopped: true, tilt: demoState.tilt, us: 21400 }); }, 60);
+    return;
+  }
   setTimeout(() => {
     if (verb === "tilt") demoState.tilt = arg / 10; else if (verb === "load") demoState.load = arg === 1; else demoState.stop = verb === "stop";
     onReply({ ack: id, cmd: verb, src: "page", res: "ok", stopped: demoState.stop, tilt: demoState.tilt, us: 18250 });

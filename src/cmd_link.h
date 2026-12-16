@@ -31,6 +31,11 @@ void cmd_link_reply(const cmd_reply_t *r);
 // Web server task: next reply, if any. Never blocks.
 bool cmd_link_next_reply(cmd_reply_t *out);
 
+// Web server task: fire the stop input's real interrupt with no button or
+// wiring, by pulling the pin low from inside the chip for a moment. False if
+// the pin or its interrupt was not set up.
+bool cmd_link_fire_stop_isr(void);
+
 // Messages lost because a queue was full.
 uint32_t cmd_link_dropped(void);
 
