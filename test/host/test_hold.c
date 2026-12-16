@@ -855,6 +855,51 @@ static void test_sluggish_drone_still_levels(void)
     CHECK(NEAR(pitch, 0.0f, 0.5f));
 }
 
+// ---- Stop command (page or button) -------------------------------------------
+
+static void test_stop_hands_back_and_latches(void)
+{
+    hold_state_t st = engaged();
+    hold_in_t in = base(true);
+    in.roll_us = 1600; in.pitch_us = 1400; in.roll_deg = 2.0f;
+    CHECK(hold_step(&HOLD_CFG, &st, &in).mode == HOLD_ACTIVE);
+    in.stopped = true;
+    hold_out_t o = hold_step(&HOLD_CFG, &st, &in);
+    CHECK(o.mode == HOLD_HANDBACK && o.reason == HB_STOPPED);
+    CHECK(o.send && o.rc_roll == 1600 && o.rc_pitch == 1400);     // pilot's sticks, at once
+    CHECK(o.rate_roll == 0.0f && st.i_roll == 0.0f);
+    in.stopped = false;                                       // "allow" must not re-engage by itself
+    for (int i = 0; i < 100; i++) CHECK(hold_step(&HOLD_CFG, &st, &in).mode == HOLD_HANDBACK);
+    hold_in_t off = base(false), on = base(true);
+    CHECK(hold_step(&HOLD_CFG, &st, &off).mode == HOLD_STANDBY);
+    CHECK(hold_step(&HOLD_CFG, &st, &on).mode == HOLD_ACTIVE);    // only the pilot's switch does
+}
+
+static void test_stop_blocks_the_switch(void)
+{
+    hold_state_t st = engaged();
+    hold_in_t off = base(false), on = base(true);
+    off.stopped = on.stopped = true;
+    for (int i = 0; i < 5; i++) {
+        hold_out_t o = hold_step(&HOLD_CFG, &st, &off);
+        CHECK(o.mode == HOLD_STANDBY && o.send);
+        o = hold_step(&HOLD_CFG, &st, &on);
+        CHECK(o.mode == HOLD_HANDBACK && o.reason == HB_STOPPED && o.send);
+    }
+}
+
+// A stop never makes the ESP32 talk when it would otherwise stay silent.
+static void test_stop_keeps_silence(void)
+{
+    hold_state_t st = engaged();
+    hold_in_t in = base(true);
+    in.stopped = true; in.rc_fresh = false;
+    hold_out_t o = hold_step(&HOLD_CFG, &st, &in);
+    CHECK(o.mode == HOLD_HANDBACK && o.reason == HB_NO_RC && !o.send);
+    st = engaged(); in = base(true); in.stopped = true; in.hold_allowed = false;
+    CHECK(!hold_step(&HOLD_CFG, &st, &in).send);
+}
+
 // ---- Configuration check ----------------------------------------------------
 
 static bool valid_with(void (*edit)(hold_cfg_t *c, float v), float v)
@@ -944,8 +989,8 @@ static void test_names(void)
     const char *want[] = {"-", "full roll", "full pitch", "full yaw", "full throttle",
                           "no attitude data", "no pilot channels",
                           "override was on at power-up (turn it off, then on)",
-                          "drone not getting closer to target"};
-    for (int r = HB_NONE; r <= HB_NOT_RESPONDING; r++)
+                          "drone not getting closer to target", "stop command"};
+    for (int r = HB_NONE; r <= HB_STOPPED; r++)
         CHECK(!strcmp(hold_reason_name((hold_reason_t)r), want[r]));
     CHECK(!strcmp(hold_reason_name((hold_reason_t)99), "-"));
 }
@@ -998,6 +1043,9 @@ int main(void)
     test_table_with_throttle_up_hands_back();
     test_small_error_never_hands_back();
     test_sluggish_drone_still_levels();
+    test_stop_hands_back_and_latches();
+    test_stop_blocks_the_switch();
+    test_stop_keeps_silence();
     test_cfg_valid();
     test_names();
     printf(fails ? "%d FAILED\n" : "all tests passed\n", fails);

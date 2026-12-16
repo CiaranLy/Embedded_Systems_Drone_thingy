@@ -22,10 +22,12 @@ jobs:
           gcc $FLAGS test/host/test_telem.c src/telem_json.c src/hold.c -lm -o build/test_telem
           gcc $FLAGS test/host/test_msp.c src/msp_codec.c src/fc_decode.c src/hold.c -lm -o build/test_msp
           gcc $FLAGS test/host/test_diag.c src/diag.c -o build/test_diag
+          gcc $FLAGS test/host/test_cmd.c src/cmd.c src/hold.c -lm -o build/test_cmd
           ./build/test_hold
           ./build/test_telem
           ./build/test_msp
           ./build/test_diag
+          ./build/test_cmd
 
   build:
     name: pio build

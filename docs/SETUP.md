@@ -10,6 +10,7 @@ is held level. Throttle, yaw, ARM and all switches stay with the pilot.
 |---|---|
 | MSP OVERRIDE switch off | Betaflight gives roll/pitch back immediately |
 | Full input on any axis (last 10% of roll, pitch or yaw travel, or full throttle up) | ESP32 passes the pilot's sticks straight through. Latched until the override switch is turned off and on again |
+| Stop button on the ESP32, or **Stop hold** on the phone page | Same as full input, and the switch can't engage the hold again until **Allow hold** is pressed (or the ESP32 restarts) |
 | ESP32 loses attitude data (stale, or not a number) | Same as full input |
 | Drone stays more than 3° off target without getting 1° closer for 1.5 s (sitting on a table with the throttle up, snagged, held, or turning the wrong way) | Same as full input |
 | ESP32 can't read the pilot's channels (no channel data for 150 ms, or ch9/ch10 absent or outside 800-2200 µs) | ESP32 stops sending; Betaflight returns roll/pitch to the radio 300 ms after the last command, so up to about 450 ms after the last good channel data |
@@ -33,6 +34,11 @@ silence applies if the version can't be read, or if the tuning in
 | RX6 (silkscreen may read "R8") | IO17 |
 | GND | GND |
 | +5V | VCC (battery connector left empty) |
+
+**Stop button (optional):** a push button between IO25 (silkscreen D2) and
+GND. No resistor needed: the pin uses its internal pull-up. Check the D2/IO25
+label on your board before wiring. Leave the button and its wires off for
+flight: a long wire next to the motors could pick up noise and trigger a stop.
 
 Flash the ESP32 with the drone battery unplugged.
 
@@ -161,6 +167,29 @@ streaming before the first flight, and watch link quality / RSSI in the
 radio's telemetry screen. SSID, password, channel and power are set at the
 top of `src/telemetry.c`.
 
+### Commands from the page
+
+| Control | Message | Effect |
+|---|---|---|
+| **Stop hold** | `stop <id>` | Hands roll/pitch back in the next control cycle and blocks the hold |
+| **Allow hold** | `allow <id>` | Removes the block. The hold engages only when the pilot turns the override switch off and on |
+| **Set tilt** | `tilt <id> <tenths>` | Tilt at full pitch stick, 0 to 5.0° (never above the value in `src/hold_cfg.h`) |
+| **Run load test** | `load <id> <0\|1>` | Bench only. A priority 1 task uses all spare time on core 1 for 30 s; loop timing is recorded separately for it (page and `/stats`) |
+
+Commands can only take authority away from the ESP32; none of them engages
+the hold. Each one travels through a queue to the control loop, which answers
+through a second queue; the page shows the answer with the time it took, or
+says so if none came within 1.5 s. If the phone disconnects, nothing changes:
+a stop stays in force and the hold doesn't depend on the page. The full
+message format is at the top of `src/cmd.h`. **In the air use the radio switch
+first**: it doesn't depend on Wi-Fi.
+
+Bench check, props off: hold on, throttle up, press **Stop hold**: ch1/ch2
+must follow the sticks and the LED must slow-blink. Cycle the override switch:
+still handed back. **Allow hold**, cycle the switch: holding again. Repeat the
+stop with the button. Then turn the phone's Wi-Fi off and on during a hold:
+the hold must carry on.
+
 ## Tuning (`src/hold_cfg.h`)
 
 The tuning lives in `src/hold_cfg.h`, shared by the firmware and the host
@@ -193,7 +222,8 @@ gcc -std=c11 -Wall -Wextra -Werror -Isrc test/host/test_hold.c src/hold.c -lm -o
 gcc -std=c11 -Wall -Wextra -Werror -Isrc test/host/test_telem.c src/telem_json.c src/hold.c -lm -o test_telem && ./test_telem
 gcc -std=c11 -Wall -Wextra -Werror -Isrc test/host/test_msp.c src/msp_codec.c src/fc_decode.c src/hold.c -lm -o test_msp && ./test_msp
 gcc -std=c11 -Wall -Wextra -Werror -Isrc test/host/test_diag.c src/diag.c -o test_diag && ./test_diag
+gcc -std=c11 -Wall -Wextra -Werror -Isrc test/host/test_cmd.c src/cmd.c src/hold.c -lm -o test_cmd && ./test_cmd
 ```
 
-CI (`.github/workflows/build.yml`) runs the same four with stricter warnings
+CI (`.github/workflows/build.yml`) runs the same five with stricter warnings
 and the address/undefined-behaviour sanitizers, then builds the firmware.

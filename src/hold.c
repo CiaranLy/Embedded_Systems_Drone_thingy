@@ -237,6 +237,8 @@ hold_out_t hold_step(const hold_cfg_t *cfg, hold_state_t *st, const hold_in_t *i
             why = HB_NO_RC;
         } else if (!attitude_ok(in)) {
             why = HB_NO_ATTITUDE;
+        } else if (in->stopped) {
+            why = HB_STOPPED;
         } else {
             why = full_input(cfg, in);
         }
@@ -372,6 +374,9 @@ const char *hold_reason_name(hold_reason_t r)
         break;
     case HB_NOT_RESPONDING:
         s = "drone not getting closer to target";
+        break;
+    case HB_STOPPED:
+        s = "stop command";
         break;
     case HB_NONE:
     default:

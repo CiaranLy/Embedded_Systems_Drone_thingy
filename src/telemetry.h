@@ -3,7 +3,8 @@
 
 // Wi-Fi telemetry. The ESP32 runs its own access point (no router needed):
 // join the network TELEM_SSID from a phone or laptop and open
-// http://192.168.4.1 for a live page fed over a WebSocket at 10 Hz.
+// http://192.168.4.1 for a live page fed over a WebSocket at 10 Hz. The page
+// can also send commands (stop, allow, tilt): see cmd.h.
 //
 // Telemetry is strictly a passenger:
 //   - it reads a copy of what the control loop already has. It sends no
@@ -26,6 +27,8 @@ typedef struct {
     uint32_t uptime_ms;
     bool fc_link;               // attitude or pilot channels arrived recently
     bool hold_allowed;          // Betaflight new enough to hand back on silence
+    bool stopped;               // stop command in force (cmd.h)
+    float tilt_deg;             // pitch tilt at full stick, as set by command
     hold_out_t out;             // controller output (mode, reason, targets, rates, rc)
     float roll_deg, pitch_deg;  // measured attitude
     float i_roll, i_pitch;      // integral terms, deg/s
@@ -36,7 +39,9 @@ typedef struct {
     uint16_t loop_ms;           // length of the last control cycle
     // Evidence for the serial monitor (diag.h); only a few go into the JSON.
     link_stats_t link;          // FC link counters
-    loop_timing_t timing;       // control-loop execution time / period
+    loop_timing_t timing;       // control-loop execution time / period, load test off
+    loop_timing_t timing_load;  // the same for cycles during the load test
+    bool load_on;               // load test running (load_test.h)
     mode_log_t modes;           // recent mode changes, so none are missed
     uint32_t boot_count;        // boots since power-on (RTC memory)
     uint8_t reset_reason;       // esp_reset_reason_t of this boot
@@ -44,9 +49,9 @@ typedef struct {
 
 // Buffer for telem_json(), terminator included. test/host/test_telem.c
 // formats the widest possible sample (every number at its longest, "false",
-// the longest reason: 540 bytes + NUL with the timing/boot fields) and
-// checks it fits. 704 keeps over 25% headroom on top of that.
-#define TELEM_JSON_MAX 704
+// the longest reason: 622 bytes + NUL) and
+// checks it fits. 832 keeps over 25% headroom on top of that.
+#define TELEM_JSON_MAX 832
 
 // Format one sample as a single-line JSON object. Non-finite floats become
 // null (a bare "nan" would break JSON.parse on the page). Returns the length

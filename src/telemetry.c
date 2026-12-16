@@ -2,18 +2,26 @@
 
 #include "telemetry.h"
 
+#include <inttypes.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+
+#include "cmd.h"
+#include "cmd_link.h"
 
 // ---- Settings ---------------------------------------------------------------
 #define TELEM_SSID          "drone-telemetry"
@@ -31,6 +39,13 @@
 #define TELEM_TASK_PRIO     4U
 #define TELEM_TASK_CORE     0
 #define TELEM_MAX_STATIONS  2U
+#define REPLIES_PER_SEND    8U              // command replies sent per 10 Hz sample
+// /stats page. vTaskGetRunTimeStats() does not check its buffer, so the task
+// count is checked first: a line is at most 40 bytes (name, count, percent).
+#define STATS_LINE_MAX      40U
+#define STATS_MAX_TASKS     24U
+#define STATS_TABLE_SIZE    ((STATS_MAX_TASKS * STATS_LINE_MAX) + 1U)
+#define STATS_SUMMARY_SIZE  896U
 
 static const char *const TAG = "telem";
 
@@ -88,18 +103,132 @@ static esp_err_t page_handler(httpd_req_t *req)
     return httpd_resp_send(req, page_start, (ssize_t)strlen(page_start));
 }
 
-// The page only listens. Anything it sends is read and dropped. (The
+// Plain-text measurements for the resource summary: CPU time per task since
+// boot, control-loop timing and free memory. Runs in the HTTP server's task on
+// core 0 and only when asked for. For the bench, not for flight: the kernel
+// scans every stack with its lock held while it fills the table, which can
+// delay the control loop's next wake-up.
+static esp_err_t stats_handler(httpd_req_t *req)
+{
+    static char table[STATS_TABLE_SIZE];    // static: only the httpd task runs this
+    static char summary[STATS_SUMMARY_SIZE];
+    static telem_t t;
+
+    telemetry_latest(&t);       // before the table, so the scan isn't in the timing
+    table[0] = '\0';
+    if (uxTaskGetNumberOfTasks() <= STATS_MAX_TASKS) {
+        vTaskGetRunTimeStats(table);
+    }
+    const loop_timing_t *tm = &t.timing;
+    const loop_timing_t *tl = &t.timing_load;
+    const int n = snprintf(summary, sizeof summary,
+        "\nCPU %% is of one core: the tasks on each core add up to 100%%.\n\n"
+        "uptime %" PRIu32 " ms\n"
+        "Control loop, load test off (deadline 40000 us; exec includes waiting for the FC):\n"
+        "exec min/avg/max %" PRIu32 "/%" PRIu32 "/%" PRIu32 " us\n"
+        "period avg %" PRIu32 " us, max jitter %" PRIu32 " us\n"
+        "deadline misses %" PRIu32 ", cycles %" PRIu32 "\n\n"
+        "Control loop during the load test:\n"
+        "exec min/avg/max %" PRIu32 "/%" PRIu32 "/%" PRIu32 " us\n"
+        "period avg %" PRIu32 " us, max jitter %" PRIu32 " us\n"
+        "deadline misses %" PRIu32 ", cycles %" PRIu32 "\n\n"
+        "overruns %" PRIu32 " in total\n"
+        "heap free %" PRIu32 ", min %" PRIu32 ", largest %u\n"
+        "stack free: httpd %u, telem %" PRIu32 "\n",
+        t.uptime_ms, (tm->exec_us.n > 0U) ? tm->exec_us.min : 0U, stat_avg(&tm->exec_us), tm->exec_us.max,
+        stat_avg(&tm->period_us), tm->max_jitter_us,
+        tm->deadline_misses, tm->exec_us.n,
+        (tl->exec_us.n > 0U) ? tl->exec_us.min : 0U, stat_avg(&tl->exec_us), tl->exec_us.max,
+        stat_avg(&tl->period_us), tl->max_jitter_us, tl->deadline_misses, tl->exec_us.n,
+        t.link.overruns,
+        esp_get_free_heap_size(), esp_get_minimum_free_heap_size(),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+        (unsigned)uxTaskGetStackHighWaterMark(NULL), telemetry_sender_stack_free());
+    if ((n < 0) || ((size_t)n >= sizeof summary)) {
+        return httpd_resp_send_500(req);
+    }
+    (void)httpd_resp_set_type(req, "text/plain");
+    (void)httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_sendstr_chunk(req, (table[0] != '\0') ? table : "task table unavailable\n");
+    if (err == ESP_OK) {
+        err = httpd_resp_sendstr_chunk(req, summary);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_sendstr_chunk(req, NULL);      // end of response
+    }
+    return err;
+}
+
+// Answer one viewer straight away, for commands that never reach the control
+// task: not understood, or the queue is full.
+static esp_err_t reply_now(httpd_req_t *req, const cmd_msg_t *m, cmd_result_t res)
+{
+    static char json[CMD_JSON_MAX];     // static: only the httpd task runs this
+    static telem_t t;
+    telemetry_latest(&t);
+    const cmd_reply_t r = {
+        .type = m->type, .src = CMD_SRC_PAGE, .id = m->id, .result = res,
+        .stopped = t.stopped, .tilt_deg = t.tilt_deg,
+    };
+    const int n = cmd_reply_json(&r, json, sizeof json);
+    if (n < 0) {
+        return ESP_OK;
+    }
+    httpd_ws_frame_t f = {
+        .final = true, .type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)json, .len = (size_t)n,
+    };
+    return httpd_ws_send_frame(req, &f);
+}
+
+// A message from the page is one command (cmd.h). It is only checked and
+// queued here; the control task carries it out in its next cycle and its
+// reply comes back through the other queue (ws_broadcast). (The
 // WebSocket handshake itself is answered by the server and never reaches
 // this handler: esp_http_server/src/httpd_uri.c, IDF 6.1.)
 static esp_err_t ws_handler(httpd_req_t *req)
 {
-    uint8_t buf[32];
+    const int64_t now = esp_timer_get_time();
+    uint8_t buf[CMD_TEXT_MAX];
     httpd_ws_frame_t f = {.payload = buf};
     esp_err_t err = httpd_ws_recv_frame(req, &f, 0U);
     if ((err != ESP_OK) || (f.len > sizeof buf)) {
         return ESP_FAIL;
     }
-    return (f.len != 0U) ? httpd_ws_recv_frame(req, &f, f.len) : ESP_OK;
+    if (f.len != 0U) {
+        err = httpd_ws_recv_frame(req, &f, f.len);
+    }
+    if ((err != ESP_OK) || (f.type != HTTPD_WS_TYPE_TEXT)) {
+        return err;
+    }
+    cmd_msg_t m = {.type = CMD_STOP, .src = CMD_SRC_PAGE, .t_us = now};
+    if (!cmd_parse((const char *)buf, f.len, &m)) {
+        err = reply_now(req, &m, CMD_RES_BAD);
+    } else if (!cmd_link_send(&m)) {
+        err = reply_now(req, &m, CMD_RES_BUSY);
+    } else {
+        // queued: the control task answers
+        ESP_LOGI(TAG, "page command \"%.*s\"", (int)f.len, (const char *)buf);
+    }
+    return err;
+}
+
+// Send one text frame to every connected page.
+static void send_to_pages(const int *fds, size_t nfds, char *text, int len)
+{
+    httpd_ws_frame_t f = {
+        .final = true,
+        .type = HTTPD_WS_TYPE_TEXT,
+        .payload = (uint8_t *)text,
+        .len = (size_t)len,
+    };
+    for (size_t i = 0U; i < nfds; i++) {
+        if (httpd_ws_get_fd_info(s_httpd, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+            if (httpd_ws_send_frame_async(s_httpd, fds[i], &f) != ESP_OK) {
+                // A viewer that can't keep up: drop it, the page reconnects.
+                (void)httpd_sess_trigger_close(s_httpd, fds[i]);
+            }
+        }
+    }
 }
 
 // Runs in the HTTP server's task (httpd_queue_work), so it never races the
@@ -127,18 +256,16 @@ static void ws_broadcast(void *arg)
     if (httpd_get_client_list(s_httpd, &nfds, fds) != ESP_OK) {
         return;
     }
-    httpd_ws_frame_t f = {
-        .final = true,
-        .type = HTTPD_WS_TYPE_TEXT,
-        .payload = (uint8_t *)json,
-        .len = (size_t)n,
-    };
-    for (size_t i = 0U; i < nfds; i++) {
-        if (httpd_ws_get_fd_info(s_httpd, fds[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
-            if (httpd_ws_send_frame_async(s_httpd, fds[i], &f) != ESP_OK) {
-                // A viewer that can't keep up: drop it, the page reconnects.
-                (void)httpd_sess_trigger_close(s_httpd, fds[i]);
-            }
+    send_to_pages(fds, nfds, json, n);
+
+    // Then the control task's answers to commands. Taken even with nobody
+    // connected, so a page that joins later isn't sent old ones.
+    static char ack[CMD_JSON_MAX];
+    cmd_reply_t r;
+    for (uint32_t i = 0U; (i < REPLIES_PER_SEND) && cmd_link_next_reply(&r); i++) {
+        const int len = cmd_reply_json(&r, ack, sizeof ack);
+        if (len > 0) {
+            send_to_pages(fds, nfds, ack, len);
         }
     }
 }
@@ -162,6 +289,10 @@ static bool http_start(void)
     bool ok = step_ok(httpd_register_uri_handler(s_httpd, &page), "register /");
     if (ok) {
         ok = step_ok(httpd_register_uri_handler(s_httpd, &ws), "register /ws");
+    }
+    static const httpd_uri_t stats = {.uri = "/stats", .method = HTTP_GET, .handler = stats_handler};
+    if (ok) {
+        ok = step_ok(httpd_register_uri_handler(s_httpd, &stats), "register /stats");
     }
     return ok;
 }
